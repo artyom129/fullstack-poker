@@ -40,3 +40,22 @@ export interface StoredHand {
   result: HandResult;
 }
 
+
+export interface SeatStats {
+  seat: number;
+  handsWon: number;
+  showdownsWon: number;
+  net: number;
+  voluntarilyPlayed: number;
+  vpip: number;
+  biggestWin: number;
+}
+
+export interface TableStats {
+  hands: number;
+  showdowns: number;
+  foldWins: number;
+  biggestPot: number;
+  biggestPotHandId: string | null;
+  seats: SeatStats[];
+}

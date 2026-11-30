@@ -101,6 +101,25 @@ class HandResponse(BaseModel):
     result: dict[str, object]
 
 
+class SeatStats(BaseModel):
+    seat: int
+    hands_won: int = Field(alias="handsWon")
+    showdowns_won: int = Field(alias="showdownsWon")
+    net: int
+    voluntarily_played: int = Field(alias="voluntarilyPlayed")
+    vpip: float
+    biggest_win: int = Field(alias="biggestWin")
+
+
+class StatsResponse(BaseModel):
+    hands: int
+    showdowns: int
+    fold_wins: int = Field(alias="foldWins")
+    biggest_pot: int = Field(alias="biggestPot")
+    biggest_pot_hand_id: UUID | None = Field(alias="biggestPotHandId")
+    seats: list[SeatStats]
+
+
 class ErrorDetail(BaseModel):
     code: str
     message: str

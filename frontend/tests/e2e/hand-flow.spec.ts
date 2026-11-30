@@ -73,3 +73,29 @@ test("resets with the next configured stack and persists an all-in hand", async 
   await expectSavedAfterReload(page);
 });
 
+
+test("plays a hand against bots and counts it in the stats", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.goto("/");
+  await page.getByTestId("mode-bots").click();
+  await page.getByTestId("starting-stack").fill("400");
+  await page.getByTestId("start-reset").click();
+
+  // Bot cards stay face down while the hand runs.
+  await expect(page.getByTestId("player-3").getByLabel("Hidden card")).toHaveCount(2);
+
+  const completed = page.getByTestId("hand-completed");
+  const fold = page.getByTestId("action-fold");
+  while (!(await completed.isVisible())) {
+    if (await fold.isEnabled({ timeout: 500 }).catch(() => false)) {
+      await fold.click();
+    } else {
+      await page.waitForTimeout(200);
+    }
+  }
+  await expect(completed).toContainText("Saved to history");
+
+  await page.getByTestId("tab-stats").click();
+  await expect(page.getByTestId("table-stats")).toContainText("Hands");
+  await expect(page.getByTestId("stats-seat-0")).toContainText("You");
+});

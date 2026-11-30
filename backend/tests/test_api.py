@@ -17,8 +17,8 @@ class FakeRepository:
     async def get(self, hand_id: UUID):
         return self.hands.get(hand_id)
 
-    async def list_recent(self):
-        return list(reversed(self.hands.values()))
+    async def list_recent(self, limit: int = 30):
+        return list(reversed(self.hands.values()))[:limit]
 
 
 @pytest.fixture
@@ -88,3 +88,57 @@ async def test_duplicate_hand_returns_409_error(
     response = await client.post("/api/hands", json=fold_payload)
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "hand_exists"
+
+
+async def test_stats_sum_saved_hands_per_seat(
+    client: httpx.AsyncClient,
+    fold_payload: dict,
+    showdown_payload: dict,
+) -> None:
+    assert (await client.post("/api/hands", json=fold_payload)).status_code == 201
+    assert (await client.post("/api/hands", json=showdown_payload)).status_code == 201
+
+    response = await client.get("/api/stats")
+    assert response.status_code == 200
+    stats = response.json()
+    assert stats["hands"] == 2
+    assert stats["showdowns"] == 1
+    assert stats["foldWins"] == 1
+    assert stats["biggestPot"] == 1_800
+    assert stats["biggestPotHandId"] == showdown_payload["id"]
+
+    seats = {row["seat"]: row for row in stats["seats"]}
+    # Chips only move between seats, so the table nets out to zero.
+    assert sum(row["net"] for row in seats.values()) == 0
+    # Fold hand: the big blind takes the small blind's 20. Showdown: As5s makes
+    # the wheel on 2c 3d 4h 8s 9c and takes all six 300-chip stacks.
+    assert seats[0] == {
+        "seat": 0,
+        "handsWon": 1,
+        "showdownsWon": 1,
+        "net": 1_500,
+        "voluntarilyPlayed": 1,
+        "vpip": 0.5,
+        "biggestWin": 1_500,
+    }
+    assert seats[1]["net"] == -320
+    assert seats[2]["net"] == -280
+    assert seats[2]["handsWon"] == 1
+    assert seats[2]["showdownsWon"] == 0
+    # Every seat shoved preflop in the second hand, so each played one of two.
+    assert all(row["voluntarilyPlayed"] == 1 for row in seats.values())
+    assert seats[0]["vpip"] == 0.5
+
+
+async def test_stats_on_empty_history(client: httpx.AsyncClient) -> None:
+    response = await client.get("/api/stats")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["hands"] == 0
+    assert body["biggestPotHandId"] is None
+    assert [row["vpip"] for row in body["seats"]] == [0.0] * 6
+
+
+async def test_stats_limit_is_bounded(client: httpx.AsyncClient) -> None:
+    response = await client.get("/api/stats?limit=0")
+    assert response.status_code == 422

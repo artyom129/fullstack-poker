@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 import asyncpg
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -14,7 +14,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.domain import Hand
 from app.hand_service import HandValidationError, validate_and_settle
 from app.repository import HandRepository
-from app.schemas import ErrorResponse, HandCreate, HandResponse
+from app.schemas import ErrorResponse, HandCreate, HandResponse, StatsResponse
+from app.stats import summarize
 
 
 logging.basicConfig(
@@ -183,6 +184,15 @@ async def list_hands(
     repository: HandRepository = Depends(get_repository),
 ) -> list[HandResponse]:
     return [to_response(hand) for hand in await repository.list_recent()]
+
+
+@app.get("/api/stats", response_model=StatsResponse, response_model_by_alias=True)
+async def table_stats(
+    limit: int = Query(default=500, ge=1, le=5000),
+    repository: HandRepository = Depends(get_repository),
+) -> dict[str, object]:
+    """Per-seat results over the most recent saved hands."""
+    return summarize(await repository.list_recent(limit))
 
 
 @app.get(

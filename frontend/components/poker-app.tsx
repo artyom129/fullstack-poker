@@ -5,7 +5,8 @@ import { ChevronLeft, ChevronRight, History, ListOrdered, Minus, Plus, RotateCcw
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getHands, saveHand } from "@/lib/api";
+import { getHands, getStats, saveHand } from "@/lib/api";
+import { chooseBotAction } from "@/lib/poker/bot";
 import {
   adjustAmount,
   amountBounds,
@@ -18,10 +19,52 @@ import {
   startHand,
   validActions,
 } from "@/lib/poker/engine";
+import { seededRandom, seedFrom, winOdds } from "@/lib/poker/odds";
 import { cn } from "@/lib/utils";
-import type { StoredHand } from "@/types/api";
+import type { StoredHand, TableStats } from "@/types/api";
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
+type Mode = "hotseat" | "bots";
+
+/** In the bots mode you sit in seat 1 (index 0), at the bottom of the table. */
+const HERO_SEAT = 0;
+const BOT_DELAY_MS = 700;
+const BOT_DELAY_AFTER_FOLD_MS = 300;
+const ODDS_SAMPLES = 1500;
+
+function seatName(seat: number, mode: Mode): string {
+  return mode === "bots" && seat === HERO_SEAT ? "You" : `Player ${seat + 1}`;
+}
+
+/**
+ * Win odds shown on the seats. Every seat at once when you play all of them;
+ * only your own hand against unknown cards when the others are bots.
+ */
+function tableOdds(hand: HandState, mode: Mode): Map<number, number> {
+  const live = hand.players.filter((player) => !player.folded);
+  if (hand.completed || live.length < 2) return new Map();
+  const random = seededRandom(seedFrom(`${hand.id}:${hand.actions.length}`));
+  if (mode === "bots") {
+    const hero = hand.players[HERO_SEAT];
+    if (hero.folded) return new Map();
+    const [odds] = winOdds({
+      hands: [hero.holeCards],
+      board: hand.board,
+      unknownOpponents: live.length - 1,
+      samples: ODDS_SAMPLES,
+      random,
+    });
+    return new Map([[HERO_SEAT, odds]]);
+  }
+  const odds = winOdds({
+    hands: live.map((player) => player.holeCards),
+    board: hand.board,
+    dead: hand.players.filter((player) => player.folded).flatMap((player) => player.holeCards),
+    samples: ODDS_SAMPLES,
+    random,
+  });
+  return new Map(live.map((player, index) => [player.seat, odds[index]]));
+}
 
 const ACTION_ORDER: PlayerAction[] = ["fold", "check", "call", "bet", "raise", "allin"];
 const ACTION_LABEL: Record<PlayerAction, string> = {
@@ -55,7 +98,24 @@ export function PokerApp() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [settledHand, setSettledHand] = useState<StoredHand | null>(null);
   const [replay, setReplay] = useState<{ hand: StoredHand; step: number } | null>(null);
+  const [mode, setMode] = useState<Mode>("hotseat");
+  const [panel, setPanel] = useState<"hands" | "stats">("hands");
+  const [stats, setStats] = useState<TableStats | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
   const submittedIds = useRef(new Set<string>());
+
+  const loadStats = useCallback(async () => {
+    try {
+      setStats(await getStats());
+      setStatsError(null);
+    } catch (error) {
+      setStatsError(error instanceof Error ? error.message : "Table stats are unavailable");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStats();
+  }, [loadStats]);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -83,16 +143,43 @@ export function PokerApp() {
         setSettledHand(saved);
         setHistory((current) => [saved, ...current.filter((item) => item.id !== saved.id)]);
         setSaveStatus("saved");
+        void loadStats();
       })
       .catch((error: unknown) => {
         submittedIds.current.delete(hand.id);
         setSaveError(error instanceof Error ? error.message : "The hand could not be saved");
         setSaveStatus("error");
       });
-  }, [hand]);
+  }, [hand, loadStats]);
 
+  const botTurn =
+    mode === "bots" &&
+    hand !== null &&
+    !hand.completed &&
+    hand.currentPlayerSeat !== null &&
+    hand.currentPlayerSeat !== HERO_SEAT;
+
+  // Bots act one at a time, with a short pause so each move can be followed.
+  useEffect(() => {
+    if (!botTurn || !hand) return;
+    const delay = hand.players[HERO_SEAT].folded ? BOT_DELAY_AFTER_FOLD_MS : BOT_DELAY_MS;
+    const timer = window.setTimeout(() => {
+      try {
+        const decision = chooseBotAction(hand);
+        setHand(applyAction(hand, decision.action, decision.amount));
+      } catch (error) {
+        setActionError(error instanceof Error ? error.message : "A bot could not act");
+      }
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [botTurn, hand]);
+
+  const odds = useMemo(() => (hand ? tableOdds(hand, mode) : new Map<number, number>()), [hand, mode]);
   const bounds = useMemo(() => (hand ? amountBounds(hand) : { minimum: 40, maximum: 40 }), [hand]);
-  const available = useMemo(() => (hand ? validActions(hand) : new Set<PlayerAction>()), [hand]);
+  const available = useMemo(
+    () => (hand && !botTurn ? validActions(hand) : new Set<PlayerAction>()),
+    [hand, botTurn],
+  );
 
   useEffect(() => {
     if (bounds.minimum > 0) setAmount(bounds.minimum);
@@ -109,7 +196,7 @@ export function PokerApp() {
   }
 
   function act(action: PlayerAction) {
-    if (!hand) return;
+    if (!hand || botTurn) return;
     try {
       setHand(applyAction(hand, action, action === "bet" || action === "raise" ? amount : undefined));
       setActionError(null);
@@ -156,6 +243,21 @@ export function PokerApp() {
 
         <section className="table-column">
           <div className="control-strip">
+            <div className="mode-switch" role="radiogroup" aria-label="Who plays the other seats">
+              {(["hotseat", "bots"] as const).map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === value}
+                  data-testid={`mode-${value}`}
+                  className={cn(mode === value && "mode-on")}
+                  onClick={() => setMode(value)}
+                >
+                  {value === "hotseat" ? "Every seat" : "Against bots"}
+                </button>
+              ))}
+            </div>
             <label className="stack-field">
               <span>Starting stack</span>
               <Input
@@ -219,6 +321,14 @@ export function PokerApp() {
                   <PlayerSeat
                     key={player.seat}
                     player={player}
+                    name={seatName(player.seat, mode)}
+                    hidden={
+                      mode === "bots" &&
+                      player.seat !== HERO_SEAT &&
+                      !(hand.completed && hand.finishReason === "showdown" && !player.folded)
+                    }
+                    odds={odds.get(player.seat)}
+                    leading={odds.get(player.seat) === Math.max(...odds.values())}
                     active={hand.currentPlayerSeat === player.seat}
                     smallBlind={hand.smallBlindSeat === player.seat}
                     bigBlind={hand.bigBlindSeat === player.seat}
@@ -232,6 +342,8 @@ export function PokerApp() {
 
           <ActionConsole
             hand={hand}
+            mode={mode}
+            botTurn={botTurn}
             amount={amount}
             bounds={bounds}
             available={available}
@@ -246,7 +358,23 @@ export function PokerApp() {
         </section>
 
         <aside className="side-panel history-panel">
-          <PanelHeading icon={<History size={16} strokeWidth={1.5} />} title="Hand history" meta={`${history.length} saved`} />
+          <div className="panel-heading">
+            <div className="panel-tabs" role="tablist" aria-label="History and stats">
+              <History size={16} strokeWidth={1.5} />
+              <button type="button" role="tab" aria-selected={panel === "hands"} data-testid="tab-hands" onClick={() => setPanel("hands")}>
+                Hand history
+              </button>
+              <button type="button" role="tab" aria-selected={panel === "stats"} data-testid="tab-stats" onClick={() => setPanel("stats")}>
+                Stats
+              </button>
+            </div>
+            <span>{panel === "hands" ? `${history.length} saved` : stats ? `${stats.hands} hands` : ""}</span>
+          </div>
+          {panel === "stats" ? (
+            <div className="scroll-area" data-testid="table-stats">
+              <StatsView stats={stats} error={statsError} mode={mode} onRetry={() => void loadStats()} />
+            </div>
+          ) : (
           <div className="scroll-area history-scroll" data-testid="hand-history">
             {historyLoading ? (
               <EmptyState title="Loading history" detail="Reading saved hands" />
@@ -263,6 +391,7 @@ export function PokerApp() {
               ))
             )}
           </div>
+          )}
         </aside>
       </section>
 
@@ -328,6 +457,10 @@ function PlayLog({ actions }: { actions: ActionRecord[] }) {
 
 function PlayerSeat({
   player,
+  name,
+  hidden,
+  odds,
+  leading,
   active,
   dealer,
   smallBlind,
@@ -335,6 +468,10 @@ function PlayerSeat({
   net,
 }: {
   player: HandState["players"][number];
+  name: string;
+  hidden: boolean;
+  odds?: number;
+  leading: boolean;
   active: boolean;
   dealer: boolean;
   smallBlind: boolean;
@@ -349,7 +486,7 @@ function PlayerSeat({
       aria-current={active ? "true" : undefined}
     >
       <div className="seat-topline">
-        <span className="seat-name">{player.name}</span>
+        <span className="seat-name">{name}</span>
         <span className="seat-role">{role}</span>
       </div>
       <div className="seat-body">
@@ -358,9 +495,17 @@ function PlayerSeat({
           <span>In pot <strong>{player.committedTotal}</strong></span>
         </div>
         <div className="hole-cards">
-          {player.holeCards.map((card) => <PlayingCard key={card} card={card} size="seat" />)}
+          {player.holeCards.map((card) =>
+            hidden ? <CardBack key={card} /> : <PlayingCard key={card} card={card} size="seat" />,
+          )}
         </div>
       </div>
+      {odds !== undefined ? (
+        <div className={cn("seat-odds", leading && "odds-lead")} data-testid={`odds-${player.seat}`}>
+          <span className="odds-track"><span style={{ transform: `scaleX(${odds})` }} /></span>
+          <b>{formatOdds(odds)}</b>
+        </div>
+      ) : null}
       <div className="seat-state">
         {active ? <span className="to-act">To act</span> : null}
         {player.allIn ? <span>All-in</span> : null}
@@ -369,6 +514,16 @@ function PlayerSeat({
       </div>
     </div>
   );
+}
+
+function formatOdds(odds: number): string {
+  if (odds > 0 && odds < 0.005) return "<1%";
+  if (odds < 1 && odds > 0.995) return ">99%";
+  return `${Math.round(odds * 100)}%`;
+}
+
+function CardBack() {
+  return <span className="playing-card card-seat card-back" aria-label="Hidden card" />;
 }
 
 const SUIT_SYMBOL: Record<string, string> = { h: "♥", d: "♦", c: "♣", s: "♠" };
@@ -401,6 +556,8 @@ function buttonLabel(action: PlayerAction, enabled: boolean, toCall: number, pla
 
 function ActionConsole({
   hand,
+  mode,
+  botTurn,
   amount,
   bounds,
   available,
@@ -413,6 +570,8 @@ function ActionConsole({
   onRetrySave,
 }: {
   hand: HandState | null;
+  mode: Mode;
+  botTurn: boolean;
   amount: number;
   bounds: { minimum: number; maximum: number };
   available: Set<PlayerAction>;
@@ -425,7 +584,13 @@ function ActionConsole({
   onRetrySave: () => void;
 }) {
   if (!hand) {
-    return <div className="action-console console-empty">Start a hand, then act for each seat in turn</div>;
+    return (
+      <div className="action-console console-empty">
+        {mode === "bots"
+          ? "Start a hand. You sit at the bottom, five bots take the other seats"
+          : "Start a hand, then act for each seat in turn"}
+      </div>
+    );
   }
   if (hand.completed) {
     return (
@@ -452,8 +617,12 @@ function ActionConsole({
     <div className="action-console">
       <div className="actor">
         <span className="control-label">Action on</span>
-        <strong>{player.name}</strong>
-        <span className="to-call">To call <b>{fmt(toCall)}</b></span>
+        <strong>{seatName(player.seat, mode)}</strong>
+        {botTurn ? (
+          <span className="to-call bot-thinking" data-testid="bot-thinking">Bot is deciding</span>
+        ) : (
+          <span className="to-call">To call <b>{fmt(toCall)}</b></span>
+        )}
       </div>
       <div className="action-buttons">
         {ACTION_ORDER.map((action) => (
@@ -616,6 +785,61 @@ function ReplayOverlay({
           <Button disabled={replay.step === total} onClick={() => onChange({ ...replay, step: replay.step + 1 })}>Next <ChevronRight size={16} strokeWidth={1.5} /></Button>
         </div>
       </section>
+    </div>
+  );
+}
+
+function StatsView({
+  stats,
+  error,
+  mode,
+  onRetry,
+}: {
+  stats: TableStats | null;
+  error: string | null;
+  mode: Mode;
+  onRetry: () => void;
+}) {
+  if (error) {
+    return (
+      <div className="error-state">
+        <p>{error}</p>
+        <Button size="sm" variant="outline" onClick={onRetry}>Retry</Button>
+      </div>
+    );
+  }
+  if (!stats) return <EmptyState title="Loading stats" detail="Adding up saved hands" />;
+  if (stats.hands === 0) {
+    return <EmptyState title="No hands yet" detail="Results per seat appear after the first saved hand" />;
+  }
+  const scale = Math.max(1, ...stats.seats.map((seat) => Math.abs(seat.net)));
+  const ranked = [...stats.seats].sort((a, b) => b.net - a.net || a.seat - b.seat);
+  const showdownShare = Math.round((stats.showdowns / stats.hands) * 100);
+  return (
+    <div className="stats-view">
+      <dl className="stats-figures">
+        <div><dt>Hands</dt><dd>{fmt(stats.hands)}</dd></div>
+        <div><dt>Showdowns</dt><dd>{showdownShare}%</dd></div>
+        <div><dt>Biggest pot</dt><dd>{fmt(stats.biggestPot)}</dd></div>
+      </dl>
+      <ol className="seat-ledger">
+        {ranked.map((row) => (
+          <li key={row.seat} data-testid={`stats-seat-${row.seat}`}>
+            <span className="ledger-name">{seatName(row.seat, mode)}</span>
+            <span className={cn("net", row.net > 0 && "net-up", row.net < 0 && "net-down")}>{signed(row.net)}</span>
+            <span className="ledger-bar" aria-hidden="true">
+              <span
+                className={cn(row.net >= 0 ? "bar-up" : "bar-down")}
+                style={{ transform: `scaleX(${Math.abs(row.net) / scale})` }}
+              />
+            </span>
+            <span className="ledger-meta">
+              Won {row.handsWon}, played {Math.round(row.vpip * 100)}% preflop
+            </span>
+          </li>
+        ))}
+      </ol>
+      <p className="stats-note">Over the last {fmt(stats.hands)} saved hands. Played preflop counts calls, bets and raises before the flop, blinds excluded</p>
     </div>
   );
 }

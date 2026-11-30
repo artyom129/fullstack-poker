@@ -1,6 +1,6 @@
 import type { HandState } from "@/lib/poker/engine";
 import { handPayload } from "@/lib/poker/engine";
-import type { StoredHand } from "@/types/api";
+import type { StoredHand, TableStats } from "@/types/api";
 
 export async function getHands(): Promise<StoredHand[]> {
   const response = await fetch("/api/hands", { cache: "no-store" });
@@ -8,6 +8,14 @@ export async function getHands(): Promise<StoredHand[]> {
     throw new Error("Hand history is unavailable");
   }
   return response.json() as Promise<StoredHand[]>;
+}
+
+export async function getStats(): Promise<TableStats> {
+  const response = await fetch("/api/stats", { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, "Table stats are unavailable"));
+  }
+  return response.json() as Promise<TableStats>;
 }
 
 export async function getHand(id: string): Promise<StoredHand> {
